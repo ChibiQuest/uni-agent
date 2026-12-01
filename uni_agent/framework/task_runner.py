@@ -17,6 +17,29 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _legacy_task_config(tools_kwargs: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert the legacy SWE ``env``/``reward`` payload to a Task Config."""
+    env = tools_kwargs.get("env")
+    reward = tools_kwargs.get("reward")
+    if not isinstance(env, dict) or not isinstance(reward, dict):
+        return None
+
+    name = reward.get("name")
+    metadata = reward.get("metadata")
+    image = env.get("image")
+    if not isinstance(name, str) or not name or not isinstance(metadata, dict):
+        return None
+    if not isinstance(image, str) or not image:
+        return None
+
+    logger.warning("Adapting legacy tools_kwargs env/reward payload for task=%s", name)
+    return {
+        "name": name,
+        "sandbox": {"image": image},
+        "metadata": dict(metadata),
+    }
+
+
 def _rewrite_gateway_url(gateway_url: str, proxy_port: int) -> str:
     """Rewrite a gateway URL to the sandbox-internal tunnel (``127.0.0.1:<proxy_port>``).
 
@@ -120,6 +143,8 @@ async def run_task(
     sample values, and the live endpoint in order.
     """
     sample_config = tools_kwargs.get("task") if tools_kwargs else None
+    if not isinstance(sample_config, dict) and tools_kwargs:
+        sample_config = _legacy_task_config(tools_kwargs)
     if not isinstance(sample_config, dict):
         raise ValueError("run_task requires tools_kwargs['task'] (the serialized Task Config)")
     sample_config = dict(sample_config)
@@ -150,7 +175,9 @@ async def run_task(
     prompt = task.get("prompt", [])
     with task_span(tools_kwargs, task_name=task_name, prompt=prompt) as span:
         task_instance = get_task(task)
-        result = await task_instance.run()
+        from uni_agent.partial_rollout.sandbox_context import sandbox_session
+        with sandbox_session(session):
+            result = await task_instance.run()
         span.record_result(result, reward_posted=False)
         logger.info(
             "run_task done: task=%s reward=%s acc=%s finished=%s",

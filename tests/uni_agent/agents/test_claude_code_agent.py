@@ -53,9 +53,11 @@ def _agent() -> ClaudeCodeAgent:
 
 @pytest.mark.cpu
 @pytest.mark.level0
-def test_ensure_claude_skips_install_when_already_available(caplog):
+def test_ensure_claude_skips_install_when_already_available(caplog, monkeypatch):
     sandbox = _FakeSandbox(probe_results=[0])
-    caplog.set_level(logging.INFO, logger="uni_agent.agents.claude_code.agent")
+    target = logging.getLogger("uni_agent.agents.claude_code.agent")
+    monkeypatch.setattr(target, "handlers", [*target.handlers, caplog.handler])
+    caplog.set_level(logging.INFO, logger=target.name)
 
     asyncio.run(_agent()._ensure_claude(sandbox))
 
@@ -309,6 +311,25 @@ def test_claude_env_pins_enabled_subagents_to_policy_model(enable_subagents, exp
     env = ClaudeCodeAgent(config)._claude_env("http://gateway:8000")
 
     assert env.get("CLAUDE_CODE_SUBAGENT_MODEL") == expected_model
+
+
+@pytest.mark.cpu
+@pytest.mark.level0
+def test_cli_model_name_overrides_policy_name_for_claude_cli():
+    config = ClaudeCodeConfig(
+        model=ModelConfig(model_name="Qwen3.5-9B"),
+        cli_model_name="sonnet",
+        enable_subagents=True,
+    )
+    agent = ClaudeCodeAgent(config)
+
+    argv = agent._claude_argv("fix the bug")
+    env = agent._claude_env("http://gateway:8000")
+
+    assert argv[argv.index("--model") + 1] == "sonnet"
+    assert env["ANTHROPIC_MODEL"] == "sonnet"
+    assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "sonnet"
+    assert config.model.model_name == "Qwen3.5-9B"
 
 
 @pytest.mark.cpu

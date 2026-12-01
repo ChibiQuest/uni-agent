@@ -24,6 +24,9 @@ dependencies = [
     "verl==0.9.1",
 ]
 
+[project.optional-dependencies]
+e2b = ["e2b>=2.62.0"]
+
 [project.urls]
 Documentation = "https://uni-agent.readthedocs.io/"
 Repository = "https://github.com/verl-project/uni-agent"

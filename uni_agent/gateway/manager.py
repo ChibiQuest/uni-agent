@@ -22,6 +22,9 @@ class GatewayManager:
     and tracks which actor owns each session so lifecycle calls reach it.
     """
 
+    _pause_sandboxes = False
+    control_timeout_s = 120
+
     def __init__(
         self,
         llm_client: LLMServerClient,
@@ -54,6 +57,13 @@ class GatewayManager:
         ]
         ray.get([gateway.start.remote() for gateway in self.gateways])
         self.gateway_count = len(self.gateways)
+        self._pause_sandboxes = bool((gateway_actor_config.partial_rollout or {}).get("pause_sandboxes", False))
+        if self._pause_sandboxes:
+            partial = gateway_actor_config.partial_rollout
+            # A drain can wait for generation, then an in-flight sandbox pause;
+            # resume must additionally complete restore and the owner handshake.
+            self.control_timeout_s = max(120, float(partial.get('drain_timeout_s', 60))
+                                         + 2 * float(partial.get('sandbox_timeout_s', 90)) + 30)
         self.active_sessions_per_gateway = [0 for _ in self.gateways]
         self._session_to_gateway_index: dict[str, int] = {}
 
@@ -85,7 +95,18 @@ class GatewayManager:
         self._session_to_gateway_index[session_id] = gateway_index
         self.active_sessions_per_gateway[gateway_index] += 1
         try:
-            return await gateway.create_session.remote(session_id=session_id, **kwargs)
+            handle = await gateway.create_session.remote(session_id=session_id, **kwargs)
+            if self._pause_sandboxes:
+                handle.lifecycle_owner = gateway
+            import os
+            if os.environ.get("AGENTENV_CALLBACK_ENABLED") == "1":
+                from callback_tunnel import route_session
+                try:
+                    handle = await route_session(self, gateway_index, handle)
+                except BaseException:
+                    await gateway.abort_session.remote(session_id=session_id)
+                    raise
+            return handle
         except BaseException:
             self.active_sessions_per_gateway[gateway_index] -= 1
             self._session_to_gateway_index.pop(session_id, None)
@@ -110,7 +131,14 @@ class GatewayManager:
         """Stop owned gateway actors and clear routing state."""
         if self.gateways:
             await asyncio.gather(*(gateway.shutdown.remote() for gateway in self.gateways))
+        if hasattr(self, "_agentenv_tunnels"):
+            from callback_tunnel import close_tunnels
+            await close_tunnels(self)
         self.gateways = []
         self.gateway_count = 0
         self.active_sessions_per_gateway = []
         self._session_to_gateway_index = {}
+
+    async def wait_failure(self, session_id: str):
+        gateway, _ = self._get_gateway(session_id)
+        return await gateway.lifecycle_control.remote("wait_failure", session_id=session_id)

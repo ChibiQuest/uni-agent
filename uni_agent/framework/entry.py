@@ -14,6 +14,8 @@ yaml without authoring per-recipe glue:
 
 from __future__ import annotations
 
+import asyncio
+
 import ray
 from omegaconf import OmegaConf
 
@@ -36,6 +38,8 @@ def build_gateway_manager(*, config, llm_client) -> GatewayManager:
     model_cfg = config.actor_rollout_ref.model
     rollout_cfg = config.actor_rollout_ref.rollout
     af_cfg = rollout_cfg.custom.agent_framework
+    if af_cfg.get("partial_rollout", {}).get("enabled") and not getattr(llm_client, "uniagent_partial_control", False):
+        raise ValueError("partial_rollout requires python -m uni_agent.partial_rollout.main_ppo")
 
     apply_chat_template_kwargs = data_cfg.get("apply_chat_template_kwargs", {})
     mm_processor_kwargs = data_cfg.get("mm_processor_kwargs", {})
@@ -64,6 +68,7 @@ def build_gateway_manager(*, config, llm_client) -> GatewayManager:
         enable_last_assistant_rollback=af_cfg.get("enable_last_assistant_rollback", True),
         allowed_request_sampling_param_keys=allowed_sampling_keys,
         coalesce_reserved_exact_requests=af_cfg.get("coalesce_reserved_exact_requests", True),
+        partial_rollout=dict(af_cfg.get("partial_rollout", {})),
     )
 
     return GatewayManager(
@@ -104,6 +109,7 @@ class AgentFrameworkWorker:
     def __init__(self, *, config, gateway_manager, reward_loop_worker_handles=None) -> None:
         tq.init()
         init_rollout_trace_config(config)
+        self._batches = set()
         self.framework = build_agent_framework(
             config=config,
             gateway_manager=gateway_manager,
@@ -111,7 +117,23 @@ class AgentFrameworkWorker:
         )
 
     async def generate_sequences(self, prompts) -> None:
-        await self.framework.generate_sequences(prompts)
+        task = asyncio.current_task()
+        self._batches.add(task)
+        try:
+            await self.framework.generate_sequences(prompts)
+        finally:
+            self._batches.discard(task)
+
+    async def cancel(self, rollout_id: str, reason: str = "cancelled"):
+        return await self.framework.cancel_rollout(rollout_id, reason)
+
+    async def shutdown(self):
+        tasks = list(self._batches)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self.framework.gateway_manager.shutdown()
 
 
 class AgentFrameworkRolloutAdapter:
@@ -176,3 +198,37 @@ class AgentFrameworkRolloutAdapter:
 
         ray.get(self.framework_worker.generate_sequences.remote(prompts))
         return None
+
+    def _control(self, operation, rollout_id=None, **kwargs):
+        """Broadcast because driver and framework hold different routing-map copies."""
+        results = ray.get(
+            [
+                gateway.lifecycle_control.remote(operation, session_id=rollout_id, **kwargs)
+                for gateway in self.gateway_manager.gateways
+            ],
+            timeout=self.gateway_manager.control_timeout_s,
+        )
+        return [
+            item
+            for result in results
+            if result is not None
+            for item in (result if isinstance(result, list) else [result])
+        ]
+
+    def pause(self, rollout_id=None):
+        """Close admission; in-flight requests need the trainer's vLLM abort barrier."""
+        return self._control("pause", rollout_id)
+
+    def wait_paused(self):
+        return self._control("drain")
+
+    def resume(self, version: int, rollout_id=None):
+        """Call only after ALL vLLM replicas serve this version."""
+        return self._control("resume", rollout_id, version=version)
+
+    def status(self, rollout_id=None):
+        return self._control("status", rollout_id)
+
+    def cancel(self, rollout_id: str, reason="cancelled"):
+        self._control("cancel", rollout_id, reason=reason)
+        return ray.get(self.framework_worker.cancel.remote(rollout_id, reason), timeout=120)

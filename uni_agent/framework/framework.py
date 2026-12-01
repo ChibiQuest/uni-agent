@@ -342,6 +342,15 @@ class GatewayAgentFramework(AgentFramework):
         self._mask_unfinished_episode = mask_unfinished_episode
         self._trajectory_postprocessor = trajectory_postprocessor
         self._trajectory_postprocessor_kwargs = trajectory_postprocessor_kwargs or {}
+        partial_cfg = (
+            rollout_config.get("custom", {}).get("agent_framework", {}).get("partial_rollout", {})
+            if rollout_config is not None
+            else {}
+        )
+        self._partial_rollout = bool(partial_cfg.get("enabled", False))
+        self._episode_tasks: dict[str, asyncio.Task] = {}
+        self._cancel_reasons: dict[str, str] = {}
+        self._lifecycle_watchers: dict[str, asyncio.Task] = {}
 
     @classmethod
     def from_config(
@@ -626,6 +635,24 @@ class GatewayAgentFramework(AgentFramework):
         success_outputs = 0
         unfinished_episodes = 0
         failure_reasons: list[str] = []
+        # Partial rollout trains complete GRPO groups, not surviving siblings.
+        if self._partial_rollout and any(
+            isinstance(outcome, Exception)
+            or (
+                not isinstance(outcome, BaseException)
+                and (not outcome[0] or any(traj.finished is not True for traj in outcome[0]))
+            )
+            for outcome in outcomes
+        ):
+            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+            return {
+                "num_success_sessions": 0,
+                "num_failed_sessions": num_sessions,
+                "num_success_outputs": 0,
+                "num_unfinished_episodes": 0,
+                "num_failed_uids": 1,
+                "failure_reasons": ["incomplete_partial_rollout_group"],
+            }
         for session_index, outcome in enumerate(outcomes):
             if isinstance(outcome, Exception):
                 failed_sessions += 1
@@ -663,7 +690,7 @@ class GatewayAgentFramework(AgentFramework):
                 if any(traj.finished is False for traj in trajectories):
                     unfinished_episodes += 1
 
-        if success_sessions > 0:
+        if success_sessions > 0 and (not self._partial_rollout or success_sessions == num_sessions):
             await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "finished"})
             failed_uids = 0
         else:
@@ -738,9 +765,57 @@ class GatewayAgentFramework(AgentFramework):
                 sampling_params=sampling_params,
             )
 
-    async def _run_agent_episode(
+    async def shutdown(self):
+        tasks = list(self._episode_tasks.values())
+        for session_id in list(self._episode_tasks):
+            await self.cancel_rollout(session_id, "training_ended")
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await self.gateway_manager.shutdown()
+
+    async def cancel_rollout(self, session_id: str, reason="cancelled"):
+        task = self._episode_tasks.get(session_id)
+        if task is None:
+            return {"rollout_id": session_id, "status": "NOT_RUNNING"}
+        if session_id in self._cancel_reasons:
+            return {"rollout_id": session_id, "status": "CANCEL_REQUESTED"}
+        self._cancel_reasons[session_id] = reason
+        logger.info("session %s: cancellation requested, reason=%s", session_id, reason)
+        task.cancel()
+        # Cleanup runs in the episode's existing cancellation handler; do not
+        # block trainer weight publication on slow remote sandbox teardown.
+        return {"rollout_id": session_id, "status": "CANCEL_REQUESTED"}
+
+    async def _run_agent_episode(self, **kwargs):
+        session_id = f"session-sample-{kwargs['sample_index']}-rollout-{kwargs['session_index']}-{uuid4().hex}"
+        self._episode_tasks[session_id] = asyncio.current_task()
+        try:
+            return await self._run_agent_episode_impl(session_id=session_id, **kwargs)
+        except asyncio.CancelledError:
+            if session_id in self._cancel_reasons:
+                raise RuntimeError(f"rollout cancelled: {self._cancel_reasons[session_id]}") from None
+            raise
+        finally:
+            watcher = self._lifecycle_watchers.pop(session_id, None)
+            if watcher is not None:
+                watcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watcher
+            self._episode_tasks.pop(session_id, None)
+            self._cancel_reasons.pop(session_id, None)
+
+    async def _watch_lifecycle(self, session_id):
+        try:
+            reason = await self.gateway_manager.wait_failure(session_id)
+        except Exception as exc:
+            reason = f"lifecycle_owner_unavailable: {type(exc).__name__}"
+        if reason:
+            await self.cancel_rollout(session_id, reason)
+
+    async def _run_agent_episode_impl(
         self,
         *,
+        session_id: str,
         sample_fields: dict[str, object],
         sample_index: int,
         session_index: int,
@@ -750,7 +825,6 @@ class GatewayAgentFramework(AgentFramework):
         sampling_params: dict[str, object],
     ) -> tuple[list[Trajectory], dict[str, object]]:
         """Run one AgentRunner episode inside a Framework-created Gateway session."""
-        session_id = f"session-sample-{sample_index}-rollout-{session_index}-{uuid4().hex}"
         uid = str(sample_fields.get("uid", ""))
         session_trace = agent_loop_session(
             sample=sample_index,
@@ -782,6 +856,8 @@ class GatewayAgentFramework(AgentFramework):
                 metadata={"_trace_identity": trace_identity},
                 sampling_params=dict(sampling_params),
             )
+            if self._partial_rollout:
+                self._lifecycle_watchers[session_id] = asyncio.create_task(self._watch_lifecycle(session_id))
             logger.info(
                 "session %s start: runner=%s sample_index=%s session_index=%s global_steps=%s",
                 session_id,
@@ -1121,6 +1197,10 @@ class GatewayAgentFramework(AgentFramework):
             tags=tags,
             partition_id=partition_id,
         )
+
+        from uni_agent.partial_rollout.content_audit import record_tq
+
+        record_tq(keys, fields)
 
     def _trajectory_to_tq_field_and_tag(
         self,
