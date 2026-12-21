@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field
 
 from uni_agent.logging.redaction import _redact_sensitive_text
+from uni_agent.sandbox import managed_command, sandbox_temp_root
 
 from ..base import Agent, AgentConfig, AgentResult, RequestSamplingConfig
 from ..registry import register_agent
@@ -196,7 +197,7 @@ class HermesAgent(Agent):
         validate_messages(messages)
         model = _model_payload(cfg)
         run_id = _safe_run_id(f"{uuid.uuid4().hex}-{getattr(self.config, 'name', 'hermes')}")
-        remote_root = f"/tmp/hermes-{run_id}"
+        remote_root = f"{sandbox_temp_root()}/hermes-{run_id}"
         input_path = f"{remote_root}/input.json"
         result_path = f"{remote_root}/result.json"
         messages_path = f"{remote_root}/messages.json"
@@ -221,19 +222,21 @@ class HermesAgent(Agent):
             },
             "approval_mode": cfg.approval_mode,
         }
-        await sandbox.write_file(input_path, json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-        command = build_runner_command(
-            input_path=input_path,
-            result_path=result_path,
-            messages_path=messages_path,
-            log_path=log_path,
-            hermes_home=hermes_home,
-            tool_python=cfg.tool_python,
-            runner_script=cfg.runner_script,
-            terminal_timeout=cfg.terminal_timeout,
-            approval_mode=cfg.approval_mode,
-        )
-        process = await sandbox.exec_shell(command, timeout=cfg.run_timeout, workdir=workdir or "/testbed")
+        async with managed_command(sandbox, model["endpoint"]) as launch:
+            model["endpoint"] = launch.base_url
+            await sandbox.write_file(input_path, json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+            command = build_runner_command(
+                input_path=input_path,
+                result_path=result_path,
+                messages_path=messages_path,
+                log_path=log_path,
+                hermes_home=hermes_home,
+                tool_python=cfg.tool_python,
+                runner_script=cfg.runner_script,
+                terminal_timeout=cfg.terminal_timeout,
+                approval_mode=cfg.approval_mode,
+            )
+            process = await launch.exec_shell(command, timeout=cfg.run_timeout, workdir=workdir or "/testbed")
 
         envelope: dict[str, Any] | None = None
         if process.exit_code != -1:

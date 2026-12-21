@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import Field
 
+from uni_agent.sandbox import managed_command, sandbox_temp_root
+
 from ..base import Agent, AgentConfig, AgentResult
 from ..registry import register_agent
 
@@ -80,10 +82,12 @@ def build_dsh_command(
     """
     # DSH's llm-deepseek route honors DEEPSEEK_BASE_URL / DEEPSEEK_API_KEY. The
     # gateway has no auth path, so a dummy key is fine.
+    temp_root = sandbox_temp_root()
+    dsh_home = DSH_HOME_IN_SANDBOX if temp_root == "/tmp" else f"{temp_root}/dsh-home"
     env = {
         "DEEPSEEK_BASE_URL": base_url,
         "DEEPSEEK_API_KEY": "not-needed",
-        "DSH_HOME": DSH_HOME_IN_SANDBOX,
+        "DSH_HOME": dsh_home,
         "IS_SANDBOX": "1",
         "DISABLE_AUTOUPDATER": "1",
         # Inside the openYuanrong outer sandbox DSH has no inner bash-sandbox
@@ -123,12 +127,12 @@ def build_dsh_command(
     # the space-joined env prefix (that would swallow the dsh argv into the
     # heredoc body and never run dsh). Each building block is its own line in
     # the produced shell script (no leading ';' on any line).
-    blocks = [f"cd {shlex.quote(workdir or '/testbed')}; mkdir -p {DSH_HOME_IN_SANDBOX}"]
+    blocks = [f"cd {shlex.quote(workdir or '/testbed')}; mkdir -p {shlex.quote(dsh_home)}"]
     if model_name:
         model_patch_path, model_patch_script = _build_model_overlay_patch(
             model_name=model_name,
             max_model_len=max_model_len,
-            path="/tmp/dsh_model_patch.yml",
+            path=f"{temp_root}/dsh_model_patch.yml",
         )
         argv += ["--patch", model_patch_path]
         blocks.insert(0, model_patch_script)
@@ -145,17 +149,17 @@ def build_dsh_command(
     step_cap = int(step_limit) if step_limit is not None and step_limit > 0 else None
     if step_cap is not None:
         session_patch_path, session_patch_script = _build_session_log_patch(
-            path="/tmp/dsh_session_patch.yml",
+            path=f"{temp_root}/dsh_session_patch.yml",
         )
         argv += ["--patch", session_patch_path]
         blocks.append(session_patch_script)
 
     # Optional data-hygiene patch: disable DSH's auto session-title and auto
     # context-compaction so each rollout yields a single clean task trajectory
-    # (no 1-turn title row, no compact-boundary split). Written under /tmp so it
+    # (no 1-turn title row, no compact-boundary split). Written outside the tool image so it
     # does not depend on the mounted tool image being writable.
     hygiene_patch_path, hygiene_patch_script = _build_data_hygiene_patch(
-        path="/tmp/dsh_data_hygiene.yml",
+        path=f"{temp_root}/dsh_data_hygiene.yml",
         disable_title=disable_title_generation,
         disable_auto_compaction=disable_auto_compaction,
     )
@@ -174,7 +178,7 @@ def build_dsh_command(
         dsh_run = (
             f"{dsh_run} &\n"
             "DSPID=$!\n"
-            + _build_step_watchdog(step_limit=step_cap, session_dir=DSH_HOME_IN_SANDBOX)
+            + _build_step_watchdog(step_limit=step_cap, session_dir=dsh_home)
             + "WPID=$!\n"
             + _watchdog_wait_block()
         )
@@ -232,7 +236,7 @@ def _build_data_hygiene_patch(*, path: str, disable_title: bool, disable_auto_co
     otherwise surface as an extra 1-turn trajectory with no task signal;
     ``disable_auto_compaction`` sets ``compaction-basic.auto=false`` so a rollout
     never splits at a compaction boundary (over-length tasks fail and are masked
-    instead). Written under the sandbox ``/tmp`` so it works even when the mounted
+    instead). Written in the sandbox temporary directory so it works even when the mounted
     tool image is read-only.
     """
     body = []
@@ -403,27 +407,26 @@ class DeepSeekHarnessAgent(Agent):
             )
         task = self._extract_task(messages)
 
-        # run_task has already rewritten cfg.model.base_url to the sandbox-internal
-        # tunnel (http://127.0.0.1:<proxy_port>/v1), so it passes through as-is.
-        agent_cmd = build_dsh_command(
-            task=task,
-            base_url=cfg.model.base_url,
-            conda_env_path=cfg.conda_env_path,
-            tool_mode=cfg.tool_mode,
-            dsh_bin=cfg.dsh_bin,
-            minimal_patch_path=cfg.minimal_patch_path,
-            workdir=workdir or "/testbed",
-            model_name=cfg.model.model_name,
-            max_model_len=cfg.max_model_len,
-            permission_mode=cfg.permission_mode,
-            step_limit=cfg.step_limit,
-            disable_title_generation=cfg.disable_title_generation,
-            disable_auto_compaction=cfg.disable_auto_compaction,
-        )
-        # DSH headless has no CLI --max-turns flag; step_limit (when set) is
-        # enforced in-sandbox by a step-counting watchdog inside the launch
-        # command (kills dsh at the limit -> non-zero exit -> finished=False).
-        result = await sandbox.exec_shell(agent_cmd, timeout=cfg.run_timeout)
+        async with managed_command(sandbox, cfg.model.base_url) as launch:
+            agent_cmd = build_dsh_command(
+                task=task,
+                base_url=launch.base_url,
+                conda_env_path=cfg.conda_env_path,
+                tool_mode=cfg.tool_mode,
+                dsh_bin=cfg.dsh_bin,
+                minimal_patch_path=cfg.minimal_patch_path,
+                workdir=workdir or "/testbed",
+                model_name=cfg.model.model_name,
+                max_model_len=cfg.max_model_len,
+                permission_mode=cfg.permission_mode,
+                step_limit=cfg.step_limit,
+                disable_title_generation=cfg.disable_title_generation,
+                disable_auto_compaction=cfg.disable_auto_compaction,
+            )
+            # DSH headless has no CLI --max-turns flag; step_limit (when set) is
+            # enforced in-sandbox by a step-counting watchdog inside the launch
+            # command (kills dsh at the limit -> non-zero exit -> finished=False).
+            result = await launch.exec_shell(agent_cmd, timeout=cfg.run_timeout)
 
         # DSH headless exits 0 when the agent finishes normally; treat that as a
         # finished episode (non-zero => crash/timeout => masked from loss via

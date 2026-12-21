@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import Field
 
+from uni_agent.sandbox import managed_command, sandbox_temp_root
+
 from ..base import Agent, AgentConfig, AgentResult
 from ..registry import register_agent
 
@@ -205,19 +207,14 @@ class OpenClawAgent(Agent):
 
         workspace = workdir or "/testbed"
         episode_id = uuid.uuid4().hex
-        root = str(PurePosixPath(cfg.state_root) / episode_id)
+        state_root = cfg.state_root
+        if "state_root" not in cfg.model_fields_set:
+            state_root = f"{sandbox_temp_root()}/uni-agent-openclaw"
+        root = str(PurePosixPath(state_root) / episode_id)
         config_path = f"{root}/openclaw.json"
         prompt_path = f"{root}/task.txt"
         state_dir = f"{root}/state"
         home_dir = f"{root}/home"
-        config = build_openclaw_config(
-            base_url=model.base_url,
-            api_key=model.api_key,
-            model_name=model.model_name,
-            workspace=workspace,
-            timeout_seconds=cfg.cli_timeout_seconds,
-            conda_env_path=cfg.conda_env_path,
-        )
         prepared = await sandbox.exec_shell(f"umask 077; mkdir -p {_shell_quote_path(root)}", timeout=30)
         if prepared.exit_code != 0:
             return AgentResult(
@@ -227,7 +224,6 @@ class OpenClawAgent(Agent):
         failure = None
         cleanup_error = None
         try:
-            await sandbox.write_file(config_path, json.dumps(config, separators=(",", ":")))
             await sandbox.write_file(prompt_path, prompt)
             argv = [
                 "openclaw",
@@ -259,12 +255,22 @@ class OpenClawAgent(Agent):
                     _shell_quote_path(str(path)) for path in (env_dir / "bin", env_dir.parent.parent / "bin")
                 )
                 launch_script = f'export PATH={launch_path}:"${{PATH:-}}"; {launch_script}'
-            proc = await sandbox.exec(
-                ["bash", "-c", launch_script],
-                env=env,
-                timeout=cfg.cli_timeout_seconds + _CLI_TIMEOUT_GRACE_SECONDS,
-                workdir=workspace,
-            )
+            async with managed_command(sandbox, model.base_url) as launch:
+                config = build_openclaw_config(
+                    base_url=launch.base_url,
+                    api_key=model.api_key,
+                    model_name=model.model_name,
+                    workspace=workspace,
+                    timeout_seconds=cfg.cli_timeout_seconds,
+                    conda_env_path=cfg.conda_env_path,
+                )
+                await sandbox.write_file(config_path, json.dumps(config, separators=(",", ":")))
+                proc = await launch.exec(
+                    ["bash", "-c", launch_script],
+                    env=env,
+                    timeout=cfg.cli_timeout_seconds + _CLI_TIMEOUT_GRACE_SECONDS,
+                    workdir=workspace,
+                )
             if proc.exit_code == -1:
                 failure = {
                     "error_kind": "timeout",

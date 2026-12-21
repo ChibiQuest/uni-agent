@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import Field
 
+from uni_agent.sandbox import managed_command
+
 from ..base import Agent, AgentConfig, AgentResult
 from ..registry import register_agent
 
@@ -127,27 +129,26 @@ class MiniSweAgentAgent(Agent):
             raise ValueError("mini_swe_agent: config.model.base_url is not set (the gateway/vLLM policy endpoint)")
         task = self._extract_task(messages)
 
-        # 1) Build the task config. The agent is tunnel-agnostic: when a reverse
-        #    tunnel is configured, run_task has already rewritten model.base_url
-        #    to http://127.0.0.1:<proxy_port>, so it passes through as-is.
-        task_config = {
-            "task": task,
-            "gateway_url": cfg.model.base_url,
-            "agent": {"step_limit": cfg.step_limit},
-        }
-        config_b64 = base64.b64encode(json.dumps(task_config).encode()).decode()
+        # Resolve the local endpoint before encoding the stdin configuration.
+        async with managed_command(sandbox, cfg.model.base_url) as launch:
+            task_config = {
+                "task": task,
+                "gateway_url": launch.base_url,
+                "agent": {"step_limit": cfg.step_limit},
+            }
+            config_b64 = base64.b64encode(json.dumps(task_config).encode()).decode()
 
-        # 2) Pipe it into the prebuilt tool-image python (paths come from the task
-        #    config -- they are bound to the tool image's Dockerfile layout).
-        agent_cmd = build_agent_command(
-            config_b64=config_b64,
-            conda_env_path=cfg.conda_env_path,
-            tool_python=cfg.tool_python,
-            run_agent_script=cfg.run_agent_script,
-        )
-        result = await sandbox.exec_shell(agent_cmd, timeout=cfg.run_timeout, workdir=workdir)
+            # Pipe it into the prebuilt tool-image python (paths come from the task
+            #    config -- they are bound to the tool image's Dockerfile layout).
+            agent_cmd = build_agent_command(
+                config_b64=config_b64,
+                conda_env_path=cfg.conda_env_path,
+                tool_python=cfg.tool_python,
+                run_agent_script=cfg.run_agent_script,
+            )
+            result = await launch.exec_shell(agent_cmd, timeout=cfg.run_timeout, workdir=workdir)
 
-        # 3) Parse the result JSON from stdout (litellm noise tolerated).
+        # Parse the result JSON from stdout (litellm noise tolerated).
         agent_info = parse_agent_result(result.stdout or "")
         logger.info(
             "mini_swe_agent: done exit_status=%s submission=%d chars rc=%s",

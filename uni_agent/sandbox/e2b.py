@@ -228,6 +228,48 @@ class E2BSandbox(Sandbox):
             stderr=_to_str(result.stderr),
         )
 
+    async def _exec_managed(
+        self, argv, *, session, directory, relay_signal_path=None, timeout=None, workdir=None, env=None
+    ):
+        """Launch only the explicitly designated main command, preserving output across restores."""
+        from e2b import CommandExitException
+
+        from uni_agent.sandbox_pause.sandbox_pause import wait_registered_command
+
+        command = (
+            f"exec {shlex.join(argv)} > {shlex.quote(directory + '/stdout')} 2> {shlex.quote(directory + '/stderr')}"
+        )
+        handle = await self._require_sandbox().commands.run(
+            command,
+            background=True,
+            timeout=timeout if timeout is not None and timeout > 0 else 0,
+            user=self.user,
+            envs=env,
+            cwd=workdir,
+        )
+        try:
+            result = await wait_registered_command(
+                self._require_sandbox(),
+                handle,
+                session,
+                self.sandbox_id,
+                relay_signal_path=relay_signal_path,
+                runtime_timeout=self.runtime_timeout,
+            )
+        except CommandExitException as exc:
+            result = exc
+        except BaseException:
+            try:
+                await asyncio.shield(handle.kill())
+            except Exception:
+                logger.warning("Failed to kill managed agent in sandbox %s", self.sandbox_id)
+            raise
+        return ExecResult(
+            exit_code=int(result.exit_code or 0),
+            stdout=(await self.read_file(directory + "/stdout")).decode(errors="replace"),
+            stderr=(await self.read_file(directory + "/stderr")).decode(errors="replace"),
+        )
+
     async def read_file(self, path: str) -> bytes:
         data = await self._require_sandbox().files.read(
             path,

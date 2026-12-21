@@ -7,6 +7,8 @@ protocol, never on lifecycle.
 
 from __future__ import annotations
 
+from uni_agent.sandbox_pause.sandbox_command import AgentCommand, managed_command, sandbox_temp_root
+
 from .base import ExecResult, ImageMap, ImageMount, Sandbox, SandboxBackend, SandboxConfig
 
 # Host-local provider is stdlib-only: import (and register) it eagerly. Heavier
@@ -15,6 +17,9 @@ from .local import LocalSandbox
 from .registry import build_sandbox
 
 __all__ = [
+    "AgentCommand",
+    "managed_command",
+    "sandbox_temp_root",
     "ExecResult",
     "ImageMap",
     "ImageMount",

@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 
 from pydantic import Field
 
+from uni_agent.sandbox import managed_command, sandbox_temp_root
+
 from ..base import Agent, AgentConfig, AgentResult
 from ..registry import register_agent
 
@@ -234,21 +236,22 @@ class CodexAgent(Agent):
         task_b64 = base64.b64encode(user_prompt.encode()).decode()
         catalog_path = None
         if cfg.model_catalog_path is not None:
-            catalog_path = f"/tmp/codex-model-catalog-{uuid.uuid4().hex}.json"
+            catalog_path = f"{sandbox_temp_root()}/codex-model-catalog-{uuid.uuid4().hex}.json"
             await sandbox.write_file(catalog_path, Path(cfg.model_catalog_path).read_text(encoding="utf-8"))
-        command = build_agent_command(
-            task_b64=task_b64,
-            codex_bin=cfg.codex_bin,
-            gateway_url=base_url,
-            model_name=model_name,
-            api_key=api_key,
-            project_dir=project_dir,
-            model_catalog_path=catalog_path,
-            codex_home=f"/tmp/codex-home-{uuid.uuid4().hex}",
-        )
+        async with managed_command(sandbox, base_url) as launch:
+            command = build_agent_command(
+                task_b64=task_b64,
+                codex_bin=cfg.codex_bin,
+                gateway_url=launch.base_url,
+                model_name=model_name,
+                api_key=api_key,
+                project_dir=project_dir,
+                model_catalog_path=catalog_path,
+                codex_home=f"{sandbox_temp_root()}/codex-home-{uuid.uuid4().hex}",
+            )
 
-        logger.info("codex: launch in %s", project_dir)
-        proc = await sandbox.exec_shell(command, timeout=cfg.run_timeout, workdir=project_dir)
+            logger.info("codex: launch in %s", project_dir)
+            proc = await launch.exec_shell(command, timeout=cfg.run_timeout, workdir=project_dir)
         parsed = parse_agent_result(proc.stdout or "", proc.exit_code)
         out_tail = _diagnostic(proc.stdout, api_key)
         err_tail = _diagnostic(proc.stderr, api_key)
